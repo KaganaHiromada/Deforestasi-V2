@@ -188,9 +188,8 @@ for ym in valid_months:
             all_alerts_list.append(gdf_tmp[['ym', 'year', 'jenis', 'm_color', 'luas_ha', 'geometry']])
 
     # Ekstrak Koordinat Ground Check
-    any_change = ee.Image(0).where(degrad_mask, 1).where(deforest_mask, 2).selfMask().rename('code')
     for z_geom, z_name in [(geom_rest, 'PKM_restorasi'), (geom_buf, 'aoi_buffer_5k')]:
-        pts = any_change.addBands(ee.Image.pixelLonLat()).addBands(pixel_area_ha.rename('ha')).sample(
+        pts = combined_alert.addBands(ee.Image.pixelLonLat()).addBands(pixel_area_ha.rename('ha')).sample(
             region=z_geom, scale=30, numPixels=8, seed=42, geometries=True
         ).getInfo()
         for f in pts.get('features', []):
@@ -198,17 +197,19 @@ for ym in valid_months:
             lat, lon = p['latitude'], p['longitude']
             all_gc_list.append({
                 'ym': ym, 'year': ym[:4], 'zona': z_name,
-                'jenis_alert': 'DEFORESTASI' if p['code'] == 2 else 'DEGRADASI',
+                'jenis_alert': 'DEFORESTASI' if p['cls'] == 2 else 'DEGRADASI',
                 'latitude': round(lat, 6), 'longitude': round(lon, 6),
                 'estimasi_ha': round(p['ha'], 3),
                 'gmaps_url': f"https://google.com{lat:.6f},{lon:.6f}"
             })
 
-# 6. Simpan Semua Hasil ke Folder data/
-pd.DataFrame(summary_rows).to_csv('data/summary_PKM.csv', index=False)
-pd.DataFrame(all_gc_list).to_csv('data/groundcheck_PKM.csv', index=False)
-
-if all_alerts_list:
-    pd.concat(all_alerts_list, ignore_index=True).to_file('data/alerts_PKM.fgb', driver='FlatGeobuf')
+    # Simpan progres setiap selesai 1 bulan
+    pd.DataFrame(summary_rows).sort_values('ym').to_csv('data/summary_PKM.csv', index=False)
+    pd.DataFrame(all_gc_list).sort_values('ym').to_csv('data/groundcheck_PKM.csv', index=False)
+    if all_alerts_list:
+        valid_gdfs = [g for g in all_alerts_list if not g.empty]
+        if valid_gdfs:
+            pd.concat(valid_gdfs, ignore_index=True).to_file('data/alerts_PKM.fgb', driver='FlatGeobuf')
+    print(f"  -> Selesai bulan {ym} ({status_txt})", flush=True)
 
 print("Selesai! Semua data PKM berhasil diperbarui.")
