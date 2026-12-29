@@ -20,7 +20,6 @@ def load_clean_ee_geom(filepath):
 
 geom_rest = load_clean_ee_geom('data/PKM_AOI.geojson')
 geom_buf = load_clean_ee_geom('data/PKM_Buffer5Km.geojson')
-geom_out_aoi = geom_buf.difference(geom_rest, 100)  # Otomatis potong area inti dari poligon buffer utuh
 study_area = geom_rest.union(geom_buf, 100)
 
 # 3. Konstanta & Parameter Sesuai Skrip Asli
@@ -46,7 +45,6 @@ DEGRAD_DELTA_MIN = -0.10
 DEGRAD_NDMI_MIN = -0.12
 DEFOREST_DELTA_MAX = -0.25
 DEFOREST_NDVI_MAX = 0.35
-NEW_OPENING_CIRCLE_RADIUS_M = 140
 
 now_dt = datetime.now(timezone.utc)
 auto_now = ee.Date(int(now_dt.timestamp() * 1000))
@@ -85,7 +83,6 @@ pixel_area_ha = ee.Image.pixelArea().divide(10000)
 # 5. Iterasi Bulan yang Sudah Berjalan
 valid_months = [ym for ym in MONTH_LABELS if ym <= current_ym_limit]
 all_alerts_list = []
-all_circles_list = []
 all_gc_list = []
 summary_rows = []
 
@@ -171,11 +168,16 @@ for ym in valid_months:
         'b_dndvi': st_buf.get('dNDVI_mean'), 'b_deg_ha': b_deg, 'b_def_ha': b_def
     })
 
-    # Ekstrak Poligon Degradasi & Deforestasi
+    # Ekstrak Poligon Degradasi & Deforestasi (Dengan Filter Noise Klaster >= 4 piksel)
     for mask_obj, jenis_lbl in [(degrad_mask, 'DEGRADASI'), (deforest_mask, 'DEFORESTASI')]:
-        fc = mask_obj.selfMask().toInt().rename('cls').reduceToVectors(
+        clean_mask = mask_obj.selfMask()
+        connected = clean_mask.connectedPixelCount(32, False)
+        filtered_mask = clean_mask.updateMask(connected.gte(4)).toInt().rename('cls')
+
+        fc = filtered_mask.reduceToVectors(
             geometry=study_area, scale=30, geometryType='polygon', eightConnected=False, maxPixels=1e13, bestEffort=True
-        ).getInfo()
+        ).limit(4500).getInfo()
+
         if fc and fc.get('features'):
             gdf_tmp = gpd.GeoDataFrame.from_features(fc['features'], crs='EPSG:4326')
             gdf_tmp['ym'] = ym
@@ -184,29 +186,6 @@ for ym in valid_months:
             gdf_tmp['m_color'] = m_color
             gdf_tmp['luas_ha'] = (gdf_tmp.to_crs('EPSG:6933').geometry.area / 10000).round(2)
             all_alerts_list.append(gdf_tmp[['ym', 'year', 'jenis', 'm_color', 'luas_ha', 'geometry']])
-
-    # Deteksi Bukaan Baru & Lingkaran 140m (Dalam & Luar AOI)
-    opening_all = deforest_mask.Or(forest_paired.And(ndvi_after.lte(DEFOREST_NDVI_MAX)).And(d_ndvi.lte(-0.18))).updateMask(valid_mask)
-    prior_col = s2_all_masked.filterDate(BASELINE_END, m_start)
-    prior_mask = ee.Image(ee.Algorithms.If(
-        prior_col.size().gt(0),
-        (lambda p_med: baseline_forest_mask.And(p_med.select('NDVI').subtract(ndvi_before).lte(-0.18)))(prior_col.select(['NDVI']).median().clip(study_area)).unmask(0),
-        ee.Image(0)
-    ))
-    new_open = opening_all.And(prior_mask.Not()).selfMask()
-
-    for z_geom, z_tag in [(geom_rest, 'IN_AOI'), (geom_out_aoi, 'OUT_AOI')]:
-        cents = new_open.clip(z_geom).selfMask().toInt().reduceToVectors(
-            geometry=z_geom, scale=30, geometryType='centroid', maxPixels=1e13, bestEffort=True
-        )
-        circs = cents.map(lambda pt: ee.Feature(pt.geometry().buffer(NEW_OPENING_CIRCLE_RADIUS_M), {
-            'ym': ym, 'year': ym[:4], 'zona': z_tag,
-            'lon': pt.geometry().coordinates().get(0),
-            'lat': pt.geometry().coordinates().get(1)
-        })).getInfo()
-        if circs and circs.get('features'):
-            gdf_c = gpd.GeoDataFrame.from_features(circs['features'], crs='EPSG:4326')
-            all_circles_list.append(gdf_c[['ym', 'year', 'zona', 'lon', 'lat', 'geometry']])
 
     # Ekstrak Koordinat Ground Check
     any_change = ee.Image(0).where(degrad_mask, 1).where(deforest_mask, 2).selfMask().rename('code')
@@ -230,9 +209,5 @@ pd.DataFrame(summary_rows).to_csv('data/summary_PKM.csv', index=False)
 pd.DataFrame(all_gc_list).to_csv('data/groundcheck_PKM.csv', index=False)
 
 if all_alerts_list:
-    pd.concat(all_alerts_list, ignore_index=True).to_file('data/alerts_PKM.fgb', driver='FlatGeobuf')
-if all_circles_list:
-    pd.concat(all_circles_list, ignore_index=True).to_file('data/circles_PKM.fgb', driver='FlatGeobuf')
-
+pd.concat(all_alerts_list, ignore_index=True).to_file('data/alerts_PKM.fgb', driver='FlatGeobuf')
 print("Selesai! Semua data PKM berhasil diperbarui.")
-
