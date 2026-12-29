@@ -11,18 +11,19 @@ sa_info = json.loads(os.environ['GEE_SERVICE_ACCOUNT_JSON'])
 credentials = ee.ServiceAccountCredentials(sa_info['client_email'], key_data=json.dumps(sa_info))
 ee.Initialize(credentials)
 
-# 2. Baca & Bersihkan GeoJSON Lokal (2D Valid Geometry)
+# 2. Baca & Bersihkan GeoJSON Lokal
 def load_clean_ee_geom(filepath):
     gdf = gpd.read_file(filepath).to_crs('EPSG:4326')
     gdf = gdf[gdf.geometry.notnull() & ~gdf.geometry.is_empty].copy()
     gdf['geometry'] = shapely.force_2d(gdf.geometry.make_valid())
-    return ee.Geometry(gdf.geometry.union_all().__geo_interface__)
+    unified = gdf.geometry.union_all().simplify(0.0005, preserve_topology=True)
+    return ee.Geometry(unified.__geo_interface__)
 
 geom_rest = load_clean_ee_geom('data/PKM_AOI.geojson')
 geom_buf = load_clean_ee_geom('data/PKM_Buffer5Km.geojson')
 study_area = geom_rest.union(geom_buf, 100)
 
-# 3. Konstanta & Parameter Sesuai Skrip Asli
+# 3. Konstanta & Parameter
 MONTH_LABELS = [
     '2026-01', '2026-02', '2026-03', '2026-04', '2026-05', '2026-06',
     '2026-07', '2026-08', '2026-09', '2026-10', '2026-11', '2026-12',
@@ -58,12 +59,11 @@ def prep_s2(img, cs_thresh):
     cs_clear = img.select('cs_cdf').gte(cs_thresh)
     scl = img.select('SCL')
     scl_clear = scl.neq(3).And(scl.neq(8)).And(scl.neq(9)).And(scl.neq(10)).And(scl.neq(11))
-    cloud_dilated = cs_clear.Not().Or(scl_clear.Not()).focal_max(radius=30, units='meters').Not()
-    optical = img.select(['B2', 'B3', 'B4', 'B8', 'B11', 'B12']).multiply(0.0001).updateMask(cloud_dilated)
+    optical = img.select(['B2', 'B4', 'B8', 'B11']).multiply(0.0001).updateMask(cs_clear.And(scl_clear))
     optical = optical.updateMask(optical.select('B2').lt(0.14))
     ndvi = optical.normalizedDifference(['B8', 'B4']).rename('NDVI')
     ndmi = optical.normalizedDifference(['B8', 'B11']).rename('NDMI')
-    return optical.addBands([ndvi, ndmi]).copyProperties(img, ['system:time_start'])
+    return ndvi.addBands(ndmi).copyProperties(img, ['system:time_start'])
 
 s2_clean = (ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED')
             .filterBounds(study_area).filterDate(BASELINE_START, filter_end_date)
@@ -78,16 +78,20 @@ baseline_col = s2_clean.filterDate(BASELINE_START, BASELINE_END)
 ndvi_before = baseline_col.select('NDVI').median().rename('NDVI_Before').clip(study_area)
 ndmi_before = baseline_col.select('NDMI').median().rename('NDMI_Before').clip(study_area)
 baseline_forest_mask = ndvi_before.gte(FOREST_BASE_NDVI_MIN)
-pixel_area_ha = ee.Image.pixelArea().divide(10000)
 
-# 5. Iterasi Bulan yang Sudah Berjalan
-valid_months = [ym for ym in MONTH_LABELS if ym <= current_ym_limit]
-all_alerts_list = []
-all_gc_list = []
-summary_rows = []
+# Cek progres lama (Incremental)
+existing_summary = pd.read_csv('data/summary_PKM.csv') if os.path.exists('data/summary_PKM.csv') else pd.DataFrame()
+existing_alerts = gpd.read_file('data/alerts_PKM.fgb') if os.path.exists('data/alerts_PKM.fgb') else gpd.GeoDataFrame()
 
-for ym in valid_months:
-    print(f"Memproses bulan: {ym}...")
+done_months = set(existing_summary['ym'].tolist()) if not existing_summary.empty else set()
+months_to_run = [ym for ym in MONTH_LABELS if ym <= current_ym_limit and (ym not in done_months or ym == current_ym_limit)]
+
+summary_rows = existing_summary[existing_summary['ym'] != current_ym_limit].to_dict('records') if not existing_summary.empty else []
+all_alerts_list = [existing_alerts[existing_alerts['ym'] != current_ym_limit]] if not existing_alerts.empty else []
+
+# 5. Iterasi Bulan & Ekstraksi Area Indikasi
+for ym in months_to_run:
+    print(f"Memproses bulan: {ym}...", flush=True)
     m_idx = MONTH_LABELS.index(ym)
     m_color = MONTH_COLOR_PALETTE[m_idx]
     m_start = ee.Date(ym + '-01')
@@ -109,12 +113,11 @@ for ym in valid_months:
 
     meta = ee.Dictionary({
         'count': chosen_col.size(),
-        'is_fb': is_fallback,
         'src': ee.Algorithms.If(clean_count.gt(0), 'S2_SR_HARMONIZED (<30% AWAN)', ee.Algorithms.If(fb_count.gt(0), 'KOMPOSIT FALLBACK (±30 HARI)', 'TIDAK ADA DATA'))
     }).getInfo()
 
     if meta['count'] == 0:
-        summary_rows.append({'ym': ym, 'year': ym[:4], 'month': ym[5:], 'status': 'TIDAK ADA DATA', 'src': meta['src'], 'count': 0, 'm_color': m_color})
+        summary_rows.append({'ym': ym, 'year': ym[:4], 'month': ym[5:], 'src': meta['src'], 'count': 0, 'm_color': m_color})
         continue
 
     m_med = chosen_col.select(['NDVI', 'NDMI']).median().clip(study_area)
@@ -135,81 +138,33 @@ for ym in valid_months:
     ))
     degrad_mask = forest_paired.And(deforest_mask.Not()).And(degrad_rule)
 
-    # Hitung Statistik Zona Restorasi & Buffer
-    def get_zone_stat(geom):
-        img_stat = ee.Image.cat([
-            before_paired, ndvi_after, d_ndvi,
-            degrad_mask.selfMask().multiply(pixel_area_ha).rename('deg_ha'),
-            deforest_mask.selfMask().multiply(pixel_area_ha).rename('def_ha')
-        ])
-        res = img_stat.reduceRegion(reducer=ee.Reducer.mean().combine(ee.Reducer.sum(), '', True), geometry=geom, scale=10, maxPixels=1e13, tileScale=8, bestEffort=True).getInfo()
-        return res or {}
+    # Ekstrak Poligon Area Indikasi (1x reduceToVectors skala 30m)
+    combined_alert = ee.Image(0).where(degrad_mask, 1).where(deforest_mask, 2).selfMask().toInt().rename('cls')
+    connected = combined_alert.connectedPixelCount(32, False)
+    filtered_alert = combined_alert.updateMask(connected.gte(4))
 
-    st_rest = get_zone_stat(geom_rest)
-    st_buf = get_zone_stat(geom_buf)
+    fc = filtered_alert.reduceToVectors(
+        geometry=study_area, scale=30, geometryType='polygon',
+        eightConnected=False, labelProperty='cls', maxPixels=1e13, bestEffort=True
+    ).limit(4500).getInfo()
 
-    r_deg = st_rest.get('deg_ha_sum') or 0.0
-    r_def = st_rest.get('def_ha_sum') or 0.0
-    b_deg = st_buf.get('deg_ha_sum') or 0.0
-    b_def = st_buf.get('def_ha_sum') or 0.0
+    if fc and fc.get('features'):
+        gdf_tmp = gpd.GeoDataFrame.from_features(fc['features'], crs='EPSG:4326')
+        gdf_tmp['ym'] = ym
+        gdf_tmp['year'] = ym[:4]
+        gdf_tmp['jenis'] = gdf_tmp['cls'].map({1: 'DEGRADASI', 2: 'DEFORESTASI'})
+        gdf_tmp['m_color'] = m_color
+        gdf_tmp['luas_ha'] = (gdf_tmp.to_crs('EPSG:6933').geometry.area / 10000).round(2)
+        all_alerts_list.append(gdf_tmp[['ym', 'year', 'jenis', 'm_color', 'luas_ha', 'geometry']])
 
-    status_txt = 'AMAN'
-    if (r_def + b_def) > 0:
-        status_txt = 'ALERT DEFORESTASI'
-    elif (r_deg + b_deg) > 0:
-        status_txt = 'ALERT DEGRADASI'
-
-    summary_rows.append({
-        'ym': ym, 'year': ym[:4], 'month': ym[5:], 'status': status_txt,
-        'src': meta['src'], 'is_fb': meta['is_fb'], 'count': meta['count'], 'm_color': m_color,
-        'r_ndvi_bef': st_rest.get('NDVI_Before_mean'), 'r_ndvi_aft': st_rest.get('NDVI_After_mean'),
-        'r_dndvi': st_rest.get('dNDVI_mean'), 'r_deg_ha': r_deg, 'r_def_ha': r_def,
-        'b_ndvi_bef': st_buf.get('NDVI_Before_mean'), 'b_ndvi_aft': st_buf.get('NDVI_After_mean'),
-        'b_dndvi': st_buf.get('dNDVI_mean'), 'b_deg_ha': b_deg, 'b_def_ha': b_def
-    })
-
-    # Ekstrak Poligon Degradasi & Deforestasi (Dengan Filter Noise Klaster >= 4 piksel)
-    for mask_obj, jenis_lbl in [(degrad_mask, 'DEGRADASI'), (deforest_mask, 'DEFORESTASI')]:
-        clean_mask = mask_obj.selfMask()
-        connected = clean_mask.connectedPixelCount(32, False)
-        filtered_mask = clean_mask.updateMask(connected.gte(4)).toInt().rename('cls')
-
-        fc = filtered_mask.reduceToVectors(
-            geometry=study_area, scale=30, geometryType='polygon', eightConnected=False, maxPixels=1e13, bestEffort=True
-        ).limit(4500).getInfo()
-
-        if fc and fc.get('features'):
-            gdf_tmp = gpd.GeoDataFrame.from_features(fc['features'], crs='EPSG:4326')
-            gdf_tmp['ym'] = ym
-            gdf_tmp['year'] = ym[:4]
-            gdf_tmp['jenis'] = jenis_lbl
-            gdf_tmp['m_color'] = m_color
-            gdf_tmp['luas_ha'] = (gdf_tmp.to_crs('EPSG:6933').geometry.area / 10000).round(2)
-            all_alerts_list.append(gdf_tmp[['ym', 'year', 'jenis', 'm_color', 'luas_ha', 'geometry']])
-
-    # Ekstrak Koordinat Ground Check
-    for z_geom, z_name in [(geom_rest, 'PKM_restorasi'), (geom_buf, 'aoi_buffer_5k')]:
-        pts = combined_alert.addBands(ee.Image.pixelLonLat()).addBands(pixel_area_ha.rename('ha')).sample(
-            region=z_geom, scale=30, numPixels=8, seed=42, geometries=True
-        ).getInfo()
-        for f in pts.get('features', []):
-            p = f['properties']
-            lat, lon = p['latitude'], p['longitude']
-            all_gc_list.append({
-                'ym': ym, 'year': ym[:4], 'zona': z_name,
-                'jenis_alert': 'DEFORESTASI' if p['cls'] == 2 else 'DEGRADASI',
-                'latitude': round(lat, 6), 'longitude': round(lon, 6),
-                'estimasi_ha': round(p['ha'], 3),
-                'gmaps_url': f"https://google.com{lat:.6f},{lon:.6f}"
-            })
+    summary_rows.append({'ym': ym, 'year': ym[:4], 'month': ym[5:], 'src': meta['src'], 'count': meta['count'], 'm_color': m_color})
 
     # Simpan progres setiap selesai 1 bulan
     pd.DataFrame(summary_rows).sort_values('ym').to_csv('data/summary_PKM.csv', index=False)
-    pd.DataFrame(all_gc_list).sort_values('ym').to_csv('data/groundcheck_PKM.csv', index=False)
     if all_alerts_list:
         valid_gdfs = [g for g in all_alerts_list if not g.empty]
         if valid_gdfs:
             pd.concat(valid_gdfs, ignore_index=True).to_file('data/alerts_PKM.fgb', driver='FlatGeobuf')
-    print(f"  -> Selesai bulan {ym} ({status_txt})", flush=True)
+    print(f"  -> Selesai bulan {ym}", flush=True)
 
-print("Selesai! Semua data PKM berhasil diperbarui.")
+print("Selesai! Data area indikasi PKM berhasil diperbarui.")
