@@ -209,5 +209,6 @@ pd.DataFrame(summary_rows).to_csv('data/summary_PKM.csv', index=False)
 pd.DataFrame(all_gc_list).to_csv('data/groundcheck_PKM.csv', index=False)
 
 if all_alerts_list:
-pd.concat(all_alerts_list, ignore_index=True).to_file('data/alerts_PKM.fgb', driver='FlatGeobuf')
+    pd.concat(all_alerts_list, ignore_index=True).to_file('data/alerts_PKM.fgb', driver='FlatGeobuf')
+
 print("Selesai! Semua data PKM berhasil diperbarui.")
