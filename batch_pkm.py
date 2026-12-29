@@ -205,7 +205,7 @@ for ym in valid_months:
             'lat': pt.geometry().coordinates().get(1)
         })).getInfo()
         if circs and circs.get('features'):
-                      gdf_c = gpd.GeoDataFrame.from_features(circs['features'], crs='EPSG:4326')
+            gdf_c = gpd.GeoDataFrame.from_features(circs['features'], crs='EPSG:4326')
             all_circles_list.append(gdf_c[['ym', 'year', 'zona', 'lon', 'lat', 'geometry']])
 
     # Ekstrak Koordinat Ground Check
