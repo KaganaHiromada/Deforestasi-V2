@@ -2,8 +2,8 @@ import streamlit as st
 import pandas as pd
 import geopandas as gpd
 import folium
+from streamlit_folium import st_folium
 import os
-import geemap.foliumap as geemap
 
 st.set_page_config(page_title="Peta Indikasi Deforestasi — PKM Restorasi", layout="wide")
 st.title("🛰️ Peta Area Indikasi Deforestasi & Degradasi — PKM Restorasi")
@@ -12,10 +12,15 @@ if not os.path.exists("data/summary_PKM.csv"):
     st.warning("Data belum tersedia. Silakan jalankan workflow GitHub Actions terlebih dahulu.")
     st.stop()
 
-df_sum = pd.read_csv("data/summary_PKM.csv")
-gdf_alerts = gpd.read_file("data/alerts_PKM.fgb") if os.path.exists("data/alerts_PKM.fgb") else gpd.GeoDataFrame()
-gdf_rest = gpd.read_file("data/PKM_AOI.geojson").to_crs("EPSG:4326")
-gdf_buf = gpd.read_file("data/PKM_Buffer5Km.geojson").to_crs("EPSG:4326")
+@st.cache_data(ttl=3600)
+def load_all_data():
+    df_s = pd.read_csv("data/summary_PKM.csv")
+    gdf_a = gpd.read_file("data/alerts_PKM.fgb") if os.path.exists("data/alerts_PKM.fgb") else gpd.GeoDataFrame()
+    gdf_r = gpd.read_file("data/PKM_AOI.geojson").to_crs("EPSG:4326")
+    gdf_b = gpd.read_file("data/PKM_Buffer5Km.geojson").to_crs("EPSG:4326")
+    return df_s, gdf_a, gdf_r, gdf_b
+
+df_sum, gdf_alerts, gdf_rest, gdf_buf = load_all_data()
 
 # --- SIDEBAR FILTER ---
 with st.sidebar:
@@ -65,9 +70,17 @@ c1.metric("Periode & Sumber Citra", sel_ym, f"{int(row_m['count'])} scene | {row
 c2.metric("Indikasi Deforestasi", f"{luas_def:,.2f} Ha")
 c3.metric("Indikasi Degradasi", f"{luas_deg:,.2f} Ha")
 
-# --- PETA LAYAR PENUH ---
+# --- PETA LAYAR PENUH (FOLIUM MURNI) ---
 center = gdf_rest.geometry.union_all().centroid
-m = geemap.Map(center=[center.y, center.x], zoom=11, basemap="HYBRID")
+m = folium.Map(
+    location=[center.y, center.x],
+    zoom_start=11,
+    tiles="https://arcgisonline.com{z}/{y}/{x}",
+    attr="Esri World Imagery"
+)
+
+# Tambahkan opsi basemap tambahan
+folium.TileLayer("OpenStreetMap", name="OpenStreetMap").add_to(m)
 
 if not sub_alerts.empty:
     folium.GeoJson(
@@ -76,21 +89,28 @@ if not sub_alerts.empty:
         style_function=lambda f: {
             'fillColor': '#d90429' if f['properties']['jenis'] == 'DEFORESTASI' else '#ff8c00',
             'color': '#d90429' if f['properties']['jenis'] == 'DEFORESTASI' else '#ff8c00',
-            'weight': 1.5, 'fillOpacity': 0.55
+            'weight': 1.5,
+            'fillOpacity': 0.55
         },
-        tooltip=folium.GeoJsonTooltip(fields=['ym', 'jenis', 'luas_ha'], aliases=['Bulan:', 'Indikasi:', 'Luas (Ha):'])
+        tooltip=folium.GeoJsonTooltip(
+            fields=['ym', 'jenis', 'luas_ha'],
+            aliases=['Bulan:', 'Indikasi:', 'Luas (Ha):']
+        )
     ).add_to(m)
 else:
     st.info(f"Tidak ditemukan area indikasi perubahan pada periode **{sel_ym}**.")
 
 folium.GeoJson(
-    gdf_buf, name="Batas Buffer 5 km",
+    gdf_buf,
+    name="Batas Buffer 5 km",
     style_function=lambda x: {'fillColor': 'none', 'color': '#ff00ff', 'weight': 2}
 ).add_to(m)
 
 folium.GeoJson(
-    gdf_rest, name="Batas PKM_restorasi",
+    gdf_rest,
+    name="Batas PKM_restorasi",
     style_function=lambda x: {'fillColor': 'none', 'color': '#00ffff', 'weight': 2.5}
 ).add_to(m)
 
-m.to_streamlit(height=650)
+folium.LayerControl().add_to(m)
+st_folium(m, width=None, height=650, returned_objects=[])
